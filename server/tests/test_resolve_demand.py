@@ -5,7 +5,9 @@
   2. 同 host 60s 节流（重试 10 次只落 1 条）；
   3. demand_summary「站点×周」口径（2026-10-23 起）：同一自然周多条 → weeks_count=1；
      不同周 → 照计；按 weeks_count 降序；days_count 作为兼容别名同值；
-  4. 分类 breakdown、last_url 取最近一条、坏行跳过、空文件返回 []。
+  4. 分类 breakdown、last_path_hash 取最近一条、last_url 恒空、坏行跳过、空文件返回 []；
+  5. 隐私（2026-12-09）：原始 URL 不落盘、不上报，只留 sha256(path)[:16]；
+     旧记录里的 url 读取时即时哈希兼容，不回写。
 运行：python tests/test_resolve_demand.py   （无需网络）
 """
 
@@ -32,14 +34,18 @@ def check(name, cond, extra=""):
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="vdl_demand_"))
 
-    # ① 落库：字段齐全、文件落在隔离目录
-    ok1 = RD.record_demand("Example.com", "https://example.com/vod/play/1/sid/2", "unsupported_platform", base_dir=tmp)
+    # ① 落库：字段齐全、文件落在隔离目录、原始 URL 不落盘
+    src_url = "https://example.com/vod/play/1/sid/2"
+    ok1 = RD.record_demand("Example.com", src_url, "unsupported_platform", base_dir=tmp)
     path = tmp / RD.LOG_NAME
     check("record_demand 返回 True 且文件已建", ok1 and path.exists())
-    rec = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-    check("字段：host 小写化 / url 截断 / category / ts",
-          rec["host"] == "example.com" and rec["url"].endswith("sid/2")
-          and rec["category"] == "unsupported_platform" and rec["ts"] > 0)
+    raw = path.read_text(encoding="utf-8")
+    rec = json.loads(raw.splitlines()[0])
+    check("字段：host 小写化 / path_hash / category / ts",
+          rec["host"] == "example.com" and rec["path_hash"] == RD.path_fingerprint(src_url)
+          and rec["category"] == "unsupported_platform" and rec["ts"] > 0, f"{rec}")
+    check("落盘无 url 键、原始 URL 不落盘",
+          "url" not in rec and "sid/2" not in raw and "example.com/vod" not in raw, raw)
 
     # ② 节流：同 host 60s 内第二次不落
     ok2 = RD.record_demand("example.com", "https://example.com/other", "unsupported_platform", base_dir=tmp)
@@ -52,6 +58,7 @@ def main():
     check("空 host 拒绝写入", RD.record_demand("", "https://x.com/1", base_dir=tmp) is False)
 
     # ③ 「站点×周」口径：手工写跨周记录（绕过 60s 节流）
+    #    这些行用**旧格式 url 字段**，顺带验证「旧记录读取时即时哈希」的兼容性。
     #    间隔整 7 天必落在不同自然周（同星期几），与"今天是周几"无关；
     #    "同周第二条"用**同一个 ts**，天然同周，不会在周一凌晨翻车。
     now = int(time.time())
@@ -82,7 +89,10 @@ def main():
           f"{by_host['a.com'].get('weeks')}")
     check("a.com 分类 breakdown 正确",
           by_host["a.com"]["categories"] == {"unsupported_platform": 2, "pending_extractor": 2})
-    check("a.com last_url 取最近一条", by_host["a.com"]["last_url"] == "https://a.com/2")
+    check("a.com last_path_hash 取最近一条（旧 url 即时哈希）",
+          by_host["a.com"]["last_path_hash"] == RD.path_fingerprint("https://a.com/2"),
+          f"{by_host['a.com'].get('last_path_hash')}")
+    check("last_url 恒空（隐私收紧后不再返回原始链接）", all(not r["last_url"] for r in s))
     check("b.com weeks_count=1", by_host["b.com"]["weeks_count"] == 1)
     check("排序：weeks_count 降序（a.com 在 b.com 前）",
           [r["host"] for r in s].index("a.com") < [r["host"] for r in s].index("b.com"))
@@ -107,6 +117,36 @@ def main():
     tail_ok = any(json.loads(l)["host"] == "fresh.com"
                   for l in (big / RD.LOG_NAME).read_text(encoding="utf-8").splitlines() if l.strip())
     check("截断后新记录仍在（尾部保留）", tail_ok)
+
+    # ⑥ 路径指纹语义：丢 query/fragment、根路径空、固定长度
+    u1 = "https://priv.example/vod/1?token=SECRET_TOKEN&uid=7#frag"
+    u2 = "https://priv.example/vod/1"
+    check("path_fingerprint 丢弃 query/fragment", RD.path_fingerprint(u1) == RD.path_fingerprint(u2))
+    check("path_fingerprint 为 16 位十六进制",
+          len(RD.path_fingerprint(u2)) == 16
+          and all(c in "0123456789abcdef" for c in RD.path_fingerprint(u2)))
+    check("根路径返回空指纹", RD.path_fingerprint("https://priv.example/") == "")
+
+    # ⑦ 上报钩子拿到的也是路径指纹；原始 URL/token 绝不落盘
+    seen = []
+    old_reporter = RD._reporter
+    RD._reporter = lambda *args: seen.append(args)
+    try:
+        pd = Path(tempfile.mkdtemp(prefix="vdl_demand_priv_"))
+        RD.record_demand("priv.example", u1, "unsupported_platform", base_dir=pd)
+        raw_priv = (pd / RD.LOG_NAME).read_text(encoding="utf-8")
+        check("上报钩子第 2 参是路径指纹（非 URL）",
+              len(seen) == 1 and seen[0][1] == RD.path_fingerprint(u1), f"{seen}")
+        check("原始 URL/token 未落盘",
+              "SECRET_TOKEN" not in raw_priv and "/vod/1" not in raw_priv, raw_priv)
+        # 已算好的指纹直传不能被二次哈希（遥测接收端走这条路）
+        pd2 = Path(tempfile.mkdtemp(prefix="vdl_demand_hash_"))
+        RD.record_demand("hash.example", category="unsupported_platform",
+                         base_dir=pd2, path_hash="abcdef0123456789")
+        r2 = json.loads((pd2 / RD.LOG_NAME).read_text(encoding="utf-8").strip())
+        check("path_hash 直传不二次哈希", r2["path_hash"] == "abcdef0123456789", f"{r2}")
+    finally:
+        RD._reporter = old_reporter
 
     print("🎉 解析需求守卫全部通过" if not FAILS else f"❌ 失败 {len(FAILS)} 项: {FAILS}")
     return 1 if FAILS else 0

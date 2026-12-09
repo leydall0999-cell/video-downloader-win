@@ -111,7 +111,7 @@ def node_info() -> dict:
 # 桌面端解析遥测回写（2026-11-03 第 3 步）：App 解析成功/失败异步 POST 到云端
 # /api/telemetry/report，写与网页版同源的 ECS 本机日志，平台健康巡检零改动即可
 # 消费主力端数据。仅联网模式（VDL_CLOUD_LINK!=0）上报；测试/离线环境静默跳过。
-# 隐私：只发 host（绝不带 URL/标题），与网页版 record_success/record_demand 同口径。
+# 隐私：只发 host + 路径指纹（sha256(path)[:16]，丢 query/片段），绝不带原始 URL/标题。
 def report_telemetry_async(host: str, key: str = "", kind: str = "resolve_ok",
                           category: str = "", url: str = "") -> None:
     import os
@@ -135,7 +135,13 @@ def report_telemetry_async(host: str, key: str = "", kind: str = "resolve_ok",
                 body = {"kind": kind, "host": h[:64], "key": (key or "")[:64]}
                 if kind == "resolve_fail":
                     body["category"] = (category or "unsupported_platform")[:40]
-                    body["url"] = (url or "")[:200]
+                    # 隐私（2026-12-09）：只发路径指纹，绝不发原始 URL
+                    # （query 里常有 token / uid / 搜索词）。
+                    try:
+                        import resolve_demand
+                        body["path_hash"] = resolve_demand.path_fingerprint(url)[:64]
+                    except Exception:  # noqa: BLE001
+                        body["path_hash"] = ""
                 data = json.dumps(body).encode("utf-8")
                 req = urllib.request.Request(
                     base + "/api/telemetry/report", data=data,

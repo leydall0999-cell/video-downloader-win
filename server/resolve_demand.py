@@ -17,17 +17,22 @@
     几个用户同时要，并不比一周内持续被要更有开发价值，周计数才反映「持续性」；
   - 写入双节流：同 host 60s 内只落一条（内存态）+ 文件超 2MB 截断保底，
     保证一个失控站点也刷不爆磁盘；
-  - URL 只留前 200 字符当「样例链接」供开发直接测试用；不记 Cookie/token。
+  - **隐私（2026-12-09 收紧）**：不再落原始 URL。只存 `host` + `path_hash`
+    （URL 路径部分的 sha256 前 16 位，去掉 query/fragment）——既能「同一页面被
+    要了多少次」聚合，又不保存用户看的是什么内容、链接里带的 token/参数。
+    历史记录里的 `url` 字段在读取时即时哈希，兼容旧数据但不回写。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LOG_NAME = ".resolve_demand.log"
 SYNC_MARKER_NAME = ".resolve_demand.synced"   # 云端回填wm：已成功上报的最大 ts
@@ -48,12 +53,33 @@ _reporter = None
 
 
 def set_demand_reporter(fn) -> None:
-    """注册一个 ``(host, url, category) -> None`` 上报回调（由 cloud_account 注入）。
+    """注册 ``(host, path_hash, category, ts) -> None`` 上报回调（由 cloud_account 注入）。
 
-    回调在后台线程里异步执行，异常一律静默，绝不影响主流程。
+    隐私：第 2 参是**路径指纹**而非 URL（见 path_fingerprint），云端同样拿不到
+    用户看了什么。旧 3 参签名仅作兼容兜底。回调在后台线程里异步执行，异常一律
+    静默，绝不影响主流程。
     """
     global _reporter
     _reporter = fn
+
+
+def path_fingerprint(url: str) -> str:
+    """URL → 路径指纹（sha256(path)[:16]）。
+
+    隐私约束（2026-12-09）：只保留「路径」的哈希，**丢弃 scheme/host/query/fragment**。
+    · 为什么留路径而不是整条 URL 的哈希：同一站点下不同栏目（/vod/play vs /live/）
+      的开发价值不同，路径指纹能把「同一类页面」聚到一起，又不暴露具体内容；
+    · 为什么丢 query：query 里常有 token / uid / 签名 / 搜索词，属于敏感信息；
+    · 空路径（如 https://x.com）返回 ""——此时只剩 host 维度。
+    """
+    try:
+        parts = urlsplit((url or "").strip())
+        path = (parts.path or "").strip()
+        if not path or path == "/":
+            return ""
+        return hashlib.sha256(path.encode("utf-8", "ignore")).hexdigest()[:16]
+    except Exception:
+        return ""
 
 
 def _demand_path(base_dir: Path | None = None) -> Path:
@@ -113,7 +139,8 @@ def pending_for_sync(base_dir: Path | None = None,
                 if ts <= wm or not host or "/" in host or " " in host:
                     continue
                 out.append({"ts": int(ts), "host": host,
-                            "url": str(rec.get("url") or "")[:MAX_URL_CHARS],
+                            "path_hash": (str(rec.get("path_hash") or "")
+                                          or path_fingerprint(str(rec.get("url") or ""))),
                             "category": str(rec.get("category") or "unsupported_platform")})
     except Exception:
         return []
@@ -121,10 +148,14 @@ def pending_for_sync(base_dir: Path | None = None,
 
 
 def record_demand(host: str, url: str = "", category: str = "unsupported_platform",
-                  base_dir: Path | None = None) -> bool:
+                  base_dir: Path | None = None,
+                  path_hash: str | None = None) -> bool:
     """登记一条站点需求。返回是否真写了（节流命中返回 False）。
 
-    任何失败都静默吞掉——需求登记是旁路统计，绝不能影响用户正在等的报错。
+    隐私：``url`` 只用于算路径指纹，**不会原样落盘/上报**（见 path_fingerprint）。
+    ``path_hash`` 供已算好指纹的调用方（如遥测接收端）直接传入，避免二次哈希；
+    为 None 时仍从 ``url`` 计算。任何失败都静默吞掉——需求登记是旁路统计，
+    绝不能影响用户正在等的报错。
     """
     host = (host or "").strip().lower()
     if not host:
@@ -135,13 +166,14 @@ def record_demand(host: str, url: str = "", category: str = "unsupported_platfor
         if now - last < THROTTLE_SECONDS:
             return False
         _last_write[host] = now
+    ph = path_hash if path_hash is not None else path_fingerprint(url)
     try:
         path = _demand_path(base_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         rec = {
             "ts": int(now),
             "host": host,
-            "url": (url or "")[:MAX_URL_CHARS],
+            "path_hash": ph,
             "category": category,
         }
         line = json.dumps(rec, ensure_ascii=False) + "\n"
@@ -160,12 +192,13 @@ def record_demand(host: str, url: str = "", category: str = "unsupported_platfor
         return False
     # 真正落库的需求，异步上报授权中心（旁路信号，失败静默）。
     # 第 4 参 ts=落库时间：实时上报与历史回填共用同一时间口径，云端按它落记录。
+    # 第 2 参是**路径指纹**（不是 URL）——云端同样拿不到用户看了什么。
     if _reporter is not None:
         try:
-            _reporter(host, (url or "")[:MAX_URL_CHARS], category, int(now))
+            _reporter(host, ph, category, int(now))
         except TypeError:
             try:  # 兼容旧 3 参签名（不应出现，仅兜底）
-                _reporter(host, (url or "")[:MAX_URL_CHARS], category)
+                _reporter(host, ph, category)
             except Exception:
                 pass
         except Exception:
@@ -183,12 +216,14 @@ def _week_key(ts: float) -> str:
 
 
 def demand_summary(days: int = DEFAULT_WINDOW_DAYS, base_dir: Path | None = None) -> list[dict]:
-    """按站点聚合需求榜：[{host, weeks_count, days_count, total, weeks, last_ts, last_url, categories}]。
+    """按站点聚合需求榜：[{host, weeks_count, days_count, total, weeks, last_ts, last_path_hash, last_url, categories}]。
 
     weeks_count = 该站点在窗口内被记录的**不同周数**（周一为界，站点级热度，重试免疫）；
     days_count  = 同值别名（旧字段名，保留给未升级的对端/前端，勿新增引用）；
     total = 窗口内原始记录数（含同一周多条，供参考）；
     weeks = 命中周的周一日期列表（新→旧，最多 12 条，供界面展示趋势）；
+    last_path_hash = 最近一条记录的路径指纹（见 path_fingerprint；隐私收紧后不再有原始 URL）；
+    last_url = **恒为空**（仅为兼容旧前端保留的键，2026-12-09 起不再返回原始链接）；
     按 weeks_count 降序，再按 last_ts 降序。
     """
     path = _demand_path(base_dir)
@@ -215,13 +250,15 @@ def demand_summary(days: int = DEFAULT_WINDOW_DAYS, base_dir: Path | None = None
                 week = _week_key(ts) or time.strftime("%Y-%m-%d", time.localtime(ts))
                 agg = per_host.setdefault(host, {
                     "host": host, "weeks": set(), "total": 0,
-                    "last_ts": 0.0, "last_url": "", "categories": {},
+                    "last_ts": 0.0, "last_path_hash": "", "categories": {},
                 })
                 agg["weeks"].add(week)
                 agg["total"] += 1
                 if ts >= agg["last_ts"]:
                     agg["last_ts"] = ts
-                    agg["last_url"] = str(rec.get("url") or "")[:MAX_URL_CHARS]
+                    # 新记录只有 path_hash；旧记录（2026-12-09 前）只有 url ⇒ 读取时即时哈希。
+                    agg["last_path_hash"] = (str(rec.get("path_hash") or "")
+                                             or path_fingerprint(str(rec.get("url") or "")))
                 cat = str(rec.get("category") or "unknown")
                 agg["categories"][cat] = agg["categories"].get(cat, 0) + 1
     except Exception:
@@ -236,7 +273,8 @@ def demand_summary(days: int = DEFAULT_WINDOW_DAYS, base_dir: Path | None = None
             "weeks": weeks[:12],
             "total": agg["total"],
             "last_ts": int(agg["last_ts"]),
-            "last_url": agg["last_url"],
+            "last_path_hash": agg["last_path_hash"],
+            "last_url": "",   # 2026-12-09 隐私收紧：不再返回原始链接（键保留兼容旧前端）
             "categories": agg["categories"],
         })
     out.sort(key=lambda r: (-r["weeks_count"], -r["last_ts"]))

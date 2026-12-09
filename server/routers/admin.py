@@ -709,12 +709,19 @@ def _merge_center_demand(rows: list, days: int) -> tuple[bool, list]:
         return True, rows
     # 中心为桌面端需求唯一真源（已含本机上报）；本机日志只补「中心没有」的
     # 离线 / 未登录需求，避免本机与中心重复计数（本机需求已包含在中心里）。
-    by_host = {cr["host"]: dict(cr) for cr in center_rows}
+    by_host: dict[str, dict] = {}
+    for cr in center_rows:
+        row = dict(cr)
+        row["last_url"] = ""   # 隐私：中心/旧对端若带原始链接，一律丢弃
+        row["last_path_hash"] = cr.get("last_path_hash") or ""
+        by_host[cr["host"]] = row
     for lr in rows:
         h = lr.get("host")
         if not h or h in by_host:
             continue  # 中心已含本机上报的同站需求，跳过避免重复
         row = dict(lr)
+        row["last_url"] = ""
+        row["last_path_hash"] = lr.get("last_path_hash") or ""
         row["nodes"] = sorted(set(lr.get("nodes") or []) | {"local"})
         by_host[h] = row
     out = sorted(

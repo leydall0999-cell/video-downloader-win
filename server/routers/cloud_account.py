@@ -646,9 +646,12 @@ def flush_pending_usages(store) -> None:
         pass  # 仍离线：保留队列下次再试
 
 
-def report_demand_async(host: str, url: str = "", category: str = "unsupported_platform",
+def report_demand_async(host: str, path_hash: str = "", category: str = "unsupported_platform",
                         ts: int = 0) -> None:
     """解析失败需求上报授权中心（与本地落库并行；fire-and-forget）。
+
+    隐私（2026-12-09）：第 2 参是 resolve_demand 注入的**路径指纹**而非 URL，
+    云端同样拿不到用户看了什么。
 
     ts=落库时间（resolve_demand.record_demand 传入）：云端按它落记录，历史
     ts（>1h 前）在中心侧放行 60s 节流（补报语义）。成功后推进本地回填水位，
@@ -680,7 +683,7 @@ def report_demand_async(host: str, url: str = "", category: str = "unsupported_p
             if not token:
                 return
             import license_client
-            item: dict = {"host": h, "url": str(url or "")[:200], "category": cat}
+            item: dict = {"host": h, "path_hash": str(path_hash or "")[:64], "category": cat}
             if ts > 0:
                 item["ts"] = ts
             license_client.demand_report_remote(token, [item])
@@ -727,7 +730,7 @@ def backfill_demand_to_center(max_batches: int = 20) -> dict:
                 break  # 单次最多 max_batches 批，剩余下次（水位保证断点续传）
             batch = pending[i:i + _rd.SYNC_BATCH]
             r = license_client.demand_report_remote(
-                token, [{"host": it["host"], "url": it["url"],
+                token, [{"host": it["host"], "path_hash": it["path_hash"],
                          "category": it["category"], "ts": it["ts"]} for it in batch])
             if not isinstance(r, dict) or not r.get("ok"):
                 return {"ok": False, "reason": "cloud_rejected", "sent": sent}
