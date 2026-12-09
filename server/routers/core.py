@@ -146,7 +146,10 @@ def report_telemetry_async(host: str, key: str = "", kind: str = "resolve_ok",
                 req = urllib.request.Request(
                     base + "/api/telemetry/report", data=data,
                     headers={"Content-Type": "application/json"})
-                tok = (os.environ.get("VDL_TELEMETRY_TOKEN") or "").strip()
+                # 服务端 F-01 收紧后必须带令牌；优先专用 token，回退到桌面端
+                # 启动即注入的 VDL_COOKIE_SYNC_TOKEN（存量用户无需新配置）。
+                tok = ((os.environ.get("VDL_TELEMETRY_TOKEN") or "").strip()
+                       or (os.environ.get("VDL_COOKIE_SYNC_TOKEN") or "").strip())
                 if tok:
                     req.add_header("X-Telemetry-Token", tok)
                 urllib.request.urlopen(req, timeout=8).read()
