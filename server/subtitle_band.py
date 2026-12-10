@@ -259,7 +259,11 @@ def _band_center(b) -> float:
 
 
 def _keep_by_position(bands, floor_tol: float = _POS_TOL_FLOOR):
-    """按帧间位置投票挑出「同一处」的命中帧，返回 (keep_indices, med, mad, tol)。"""
+    """按帧间位置投票挑出「同一处」的命中帧，返回 (keep_indices, med, mad, tol)。
+
+    🔴 2026-12-10：与管线 edit_ffmpeg.py 同源 —— 位置投票之外再加「高度离群」剔除。
+    亮块误报中心仍在字幕附近，位置投票剔不掉，但带高 > 中位 1.5 倍 ⇒ 判误报剔除，
+    避免鲁棒并集把羽化带撑到字高两倍多。"""
     n = len(bands)
     if n < 3:
         return list(range(n)), 0.0, 0.0, float(floor_tol)
@@ -268,6 +272,14 @@ def _keep_by_position(bands, floor_tol: float = _POS_TOL_FLOOR):
     mad = _median([abs(c - med) for c in centers])
     tol = max(float(floor_tol), 3.0 * mad)
     keep = [i for i, c in enumerate(centers) if abs(c - med) <= tol]
+    # 高度离群剔除（与管线侧同规则）
+    if len(keep) >= 3:
+        _hs = sorted(bands[i][1] - bands[i][0] for i in keep)
+        _mh = _median(_hs)
+        if _mh > 0:
+            _keep2 = [i for i in keep if (bands[i][1] - bands[i][0]) <= _mh * 1.5]
+            if 0 < len(_keep2) < len(keep):
+                keep = _keep2
     return keep, med, mad, tol
 
 
