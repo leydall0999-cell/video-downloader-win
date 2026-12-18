@@ -3464,9 +3464,9 @@ def _funshion_info(url: str) -> dict[str, Any]:
 # 百视TV（bestv.com.cn）：web 端播放地址由 wasm 函数 window.makepreviewquery(vid)
 # 生成签名参数 s，再请求 /api/source/preview.m3u8?s={s} 返回 HLS 流；纯 requests 无法
 # 复现 wasm 签名，走 VPS Playwright worker 调该函数拿 m3u8 直链。
-def _bestv_info(url: str) -> dict[str, Any]:
+def _bestv_info(url: str, cookie: str = "") -> dict[str, Any]:
     """调 VPS worker 拿百视TV HLS 流（preview.m3u8），构造成 yt-dlp 兼容的 info dict。"""
-    data = _call_vps_worker("bestv", url)
+    data = _call_vps_worker("bestv", url, cookie=cookie)
     video_url = data.get("video_url") or ""
     return {
         "id": data.get("video_id") or "",
@@ -6179,7 +6179,7 @@ def _probe_impl(url: str, cookie: str = "", proxy: str = "") -> dict[str, Any]:
         return _funshion_info(url)
     # 百视TV：web 端播放地址需 wasm 签名（makepreviewquery），走 VPS Playwright 解析
     if "bestv.com.cn" in (host or ""):
-        return _bestv_info(url)
+        return _bestv_info(url, cookie=cookie)
     # 金牌影院（nmwchxx.com 及换过的同族域名）：自签 API（SHA1(MD5)）拿 m3u8
     if _is_nmw_host(host):
         return _nmw_info(url, proxy=effective_proxy)
@@ -8417,7 +8417,7 @@ def _run_once(task: DownloadTask, store: TaskStore, quality_key: str, cookie: st
                 info = _funshion_info(task.url)
             elif "bestv.com.cn" in (_task_host or ""):
                 # 百视TV：wasm 签名，VPS Playwright 解析出 m3u8 直链
-                info = _bestv_info(task.url)
+                info = _bestv_info(task.url, cookie=cookie)
             elif _is_nmw_host(_task_host):
                 # 金牌影院：自签 API（SHA1(MD5)）拿多清晰度 m3u8
                 info = _nmw_info(task.url, proxy=effective_proxy)
