@@ -1418,6 +1418,9 @@ run_one test_cookie_share_host_map.py
 # 本守卫钉死：预检恒 True、渲染链路无降速模式、app.py 慢放开关默认关。
 run_one test_commentary_never_slowdown.py
 
+# 成片保存调用必须带 token（2026-12-18 漏传→401→保存后看不到文件）
+run_pytest_root test_commentary_save_token.py
+
 echo ""
 echo "========================================="
 echo "  通过: $PASS   失败: $FAIL"

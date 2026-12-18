@@ -12521,7 +12521,7 @@ el.dwVidPlayer.hidden = true;
       if (api && api.save_commentary_file_dialog) {
         aEl.textContent = '请在弹出的窗口中选择保存位置…';
         try {
-          const res = await api.save_commentary_file_dialog(cid, filename);
+          const res = await api.save_commentary_file_dialog(cid, filename, authBearerToken());
           if (res === 'CANCELLED') {
             aEl.textContent = '已取消保存';
           } else if (typeof res === 'string' && res.startsWith('ERROR:')) {
@@ -13409,7 +13409,7 @@ el.dwVidPlayer.hidden = true;
     btn.textContent = '选择中…';
     try {
       if (api && api.save_commentary_file_dialog) {
-        const res = await api.save_commentary_file_dialog(id, name);
+        const res = await api.save_commentary_file_dialog(id, name, authBearerToken());
         if (typeof res === 'string') {
           if (res === 'CANCELLED' || res.startsWith('ERROR: 已取消')) {
             // 用户取消，静默无操作
