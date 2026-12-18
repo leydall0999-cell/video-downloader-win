@@ -231,7 +231,12 @@ class TestDownloaderYoukuLocalRemoved:
         )
 
     def test_kept_youku_info_dispatch(self, downloader_py: str):
-        """仍走 _youku_info 公共 UPS 通道（粘贴优酷链接的主路径）。"""
+        """仍走 _youku_info 公共 UPS 通道（粘贴优酷链接的主路径）。
+
+        2026-12-18 起主分支改为统一入口 `_youku_dispatch`（UPS 缺 ckey/失败时才回退
+        本机浏览器抓流），守卫改为：分支调 `_youku_dispatch`，且该入口**第一步仍走**
+        `_youku_info`（UPS 通道不能被绕过）。
+        """
         # 仅截取你库分支这段
         m = re.search(
             r'if \(_host_of\(url\)\.endswith\("youku\.com"\)\):(.*?)(?=\n    # |\Z)',
@@ -240,9 +245,12 @@ class TestDownloaderYoukuLocalRemoved:
         )
         assert m, "downloader.py 缺你库解析分支"
         block = m.group(1)
-        assert "_youku_info(" in block, "你库分支未走 _youku_info"
+        assert "_youku_dispatch(" in block, "你库分支未走 _youku_dispatch 统一入口"
         assert "resolve_via_browser" not in block, "你库分支仍残留浏览器引擎调用"
         assert "get_local_ckey" not in block, "你库分支仍残留本机 ckey 注入"
+        dm = re.search(r"def _youku_dispatch\(.*?(?=\ndef |\Z)", downloader_py, re.DOTALL)
+        assert dm, "downloader.py 缺 _youku_dispatch 统一入口"
+        assert "_youku_info(" in dm.group(0), "_youku_dispatch 未走 _youku_info 公共 UPS 通道"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

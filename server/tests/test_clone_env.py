@@ -96,10 +96,42 @@ def _pretend_weights(d: Path) -> None:
 # ───────────────────────── 用例 ─────────────────────────
 
 def test_status_shape_and_no_home_writes():
-    """status() 必须秒回、形状稳定，且不往真实家目录写东西。"""
-    before = {p: p.stat().st_mtime for p in (
-        Path.home() / ".video-downloader", Path.home() / ".cache" / "qwen3tts") if p.exists()}
-    s = C.status()
+    """status() 必须秒回、形状稳定，且不往真实家目录写东西。
+
+    2026-12-18 构建自验证实测：本机 App 正在运行时也会往 ~/.video-downloader
+    写心跳/用量，用「目录 mtime 前后对比」会被并发写入误伤成偶发红。
+    改为挂 open 审计钩子，只拦截 status() 自己发起的写模式打开（进程内精确）。
+    """
+    home = os.path.realpath(str(Path.home()))
+    watched = (home, os.path.join(home, ".video-downloader"), os.path.join(home, ".cache"))
+    writes: list[str] = []
+    state = {"armed": False}
+
+    def _audit(event, args):
+        if not state["armed"] or event != "open":
+            return
+        path, mode, flags = args
+        try:
+            p = os.fspath(path)
+        except TypeError:
+            return
+        if isinstance(p, bytes):
+            p = p.decode("utf-8", "replace")
+        writing = bool(mode and any(ch in str(mode) for ch in "wax+"))
+        if not writing and isinstance(flags, int):
+            writing = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+        if not writing:
+            return
+        rp = os.path.realpath(p)
+        if any(rp == w or rp.startswith(w + os.sep) for w in watched):
+            writes.append(rp)
+
+    sys.addaudithook(_audit)
+    state["armed"] = True
+    try:
+        s = C.status()
+    finally:
+        state["armed"] = False
     for key in ("supported", "ready", "needed_mb", "disk_free_mb", "note",
                 "python", "venv", "weights", "install"):
         assert key in s, f"status() 缺字段 {key}"
@@ -107,8 +139,7 @@ def test_status_shape_and_no_home_writes():
     assert s["venv"]["kind"] in ("", "mlx", "torch")
     assert s["install"]["phase"] in ("idle", "python", "venv", "pip", "weights",
                                      "done", "error", "cancelled")
-    for p, mt in before.items():
-        assert p.stat().st_mtime == mt, f"status() 不该改到家目录：{p}"
+    assert not writes, f"status() 不该往家目录写东西：{writes[:5]}"
 
 
 def test_find_venv_prefers_install_target_over_dev_path():
