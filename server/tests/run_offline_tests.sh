@@ -1421,6 +1421,20 @@ run_one test_commentary_never_slowdown.py
 # 成片保存调用必须带 token（2026-12-18 漏传→401→保存后看不到文件）
 run_pytest_root test_commentary_save_token.py
 
+# ── 2026-12-19 补齐漏登记守卫（逐个实测通过后补挂）──────────────────────────
+run_pytest_root test_bilibili_patch_state.py
+run_pytest_root test_capability_ram.py
+run_pytest_root test_desktop_choose_files_win.py
+run_pytest_root test_desktop_qwen3tts_win.py
+run_pytest_root test_file_logging_guard.py
+run_pytest_root test_netdisk_chunked.py
+run_pytest_root test_netdisk_parallel.py
+run_pytest_root test_netdisk_ua_pick.py
+run_pytest_root test_object_store.py
+run_pytest_root test_resume_adoption.py
+run_pytest_root test_scan_and_int8_guards.py
+# 注：test_real_inference_smoke.py 需真实模型权重（@slow），按设计不进默认门禁。
+
 echo ""
 echo "========================================="
 echo "  通过: $PASS   失败: $FAIL"
