@@ -5033,6 +5033,209 @@ def _ixigua_info(url: str, cookie: str = "", proxy: str = "") -> dict[str, Any]:
     )
 
 
+# --------------------------------------------------------------------------- #
+# 新片场（xinpianchang.com）—— 2026-12-18 重写（旧结论「受限不入库」是错的）
+# --------------------------------------------------------------------------- #
+# yt-dlp 内置 XinpianchangIE 只带 `appKey` 一个参数请求 media API，2025 年起站点
+# 升级鉴权后恒返回 `{"status":10031,"message":"invalid play token"}`。真实播放页
+# 的前端请求（Chrome 实测录制）带的是四个 query 参数：
+#   GET mod-api.xinpianchang.com/mod/api/v2/media/{vid}
+#       ?appKey=<video.appKey>&token=<video.token>&expiredAt=<video.expiredAt>
+#       &extend=userInfo,userStatus
+# 这四个值全在播放页 SSR 的 `__NEXT_DATA__.props.pageProps.detail` 里：
+#   detail.video.{vid,appKey,token,expiredAt}。补齐后 API 200 返回 resource.progressive
+# （多个清晰度的 mp4 直链），Range: bytes=0- 拉流实测 206。
+#
+# 两个必须处理的环境事实：
+#   ① 网页层有字节/火山 WAF：无 Cookie 的裸请求拿到 15~57KB 的「安全检测」壳页，
+#      带本机浏览器登录态 Cookie + 正常 UA 才能拿到含 __NEXT_DATA__ 的真页（~240KB）。
+#      WAF 每次响应会 set-cookie 一个新 _ward，故失败时轮换 _ward 再试。
+#   ② 这是「需登录态」平台：没有本机 Cookie（从未在浏览器登录/访问过新片场）时
+#      明确提示，不做无意义重试。
+# progressive mp4 直链必须带 `Range: bytes=0-`，否则 403（yt-dlp 源码原注释 + 实测）。
+_XPC_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _xpc_next_data(page: str) -> dict | None:
+    """从 HTML 里抠出 __NEXT_DATA__ 的 JSON；拿不到返回 None。"""
+    i = page.find("__NEXT_DATA__")
+    if i < 0:
+        return None
+    gt = page.find(">", i)
+    lt = page.find("</script>", gt)
+    if gt < 0 or lt < 0:
+        return None
+    try:
+        return json.loads(page[gt + 1:lt].strip())
+    except Exception:
+        return None
+
+
+def _xpc_rotate_ward(cookie: str, headers: Any) -> str:
+    """用响应下发的 Set-Cookie 更新 Cookie 串里的 _ward（WAF 挑战轮换）。
+
+    headers 可能是 requests 的 CaseInsensitiveDict（无 get_all），也可能是 urllib 的
+    HTTPMessage（有 get_all）。统一取所有 Set-Cookie 值，正则抠出 _ward=…。
+    """
+    vals: list[str] = []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        try:
+            vals = list(get_all("Set-Cookie") or [])
+        except Exception:
+            vals = []
+    if not vals:
+        one = headers.get("Set-Cookie") if hasattr(headers, "get") else None
+        if one:
+            vals = [one]
+    cur = cookie
+    for raw in vals:
+        # 单条可能形如 "_ward=xxx; Path=/"，也可能被合并成多条逗号串
+        for m in re.finditer(r"(?:^|[;,]\s*)_ward=([^;,]+)", raw or ""):
+            new = m.group(1).strip()
+            if new:
+                cur = re.sub(r"(^|;\s*)_ward=[^;]*",
+                             lambda mm: mm.group(1) + "_ward=" + new, cur)
+    return cur
+
+
+def _xinpianchang_info(url: str, cookie: str = "", proxy: str = "") -> dict[str, Any]:
+    """新片场解析：本机登录态过 WAF → 网页拿 token → media API 拿 progressive mp4。
+
+    与 yt-dlp 内置 XinpianchangIE 的区别：补齐 token/expiredAt/extend 三个被遗漏的
+    鉴权参数（详见函数上方注释）。失败时按字节 WAF 特性轮换 _ward 重试。
+    """
+    import requests as _rq
+
+    ck = (cookie or "").strip() or (get_browser_cookie_header("www.xinpianchang.com", url) or "")
+    if not ck:
+        raise ResolveError(
+            "新片场需要浏览器 Cookie",
+            "新片场（xinpianchang.com）有字节风控，必须带登录态才能解析播放地址"
+            "（不是链接失效）。\n\n一次性解决（约 30 秒）：\n"
+            "① 用 Chrome / Edge 打开 https://www.xinpianchang.com 并登录（或随便看一个视频让风控放行）；\n"
+            "② 回到视频工坊重新点「解析」——本机会自动读取该浏览器 Cookie。",
+            category="cookie_required",
+        )
+    sess = _rq.Session()
+    sess.trust_env = False  # 桌面进程常继承系统代理，国内站直连更稳
+    page_headers = {
+        "User-Agent": _XPC_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Cookie": ck,
+        "Referer": "https://www.xinpianchang.com/",
+    }
+    nd = None
+    for attempt in range(4):
+        try:
+            r = sess.get(url, headers=page_headers, timeout=(12, 30),
+                         proxies={"http": proxy, "https": proxy} if proxy else None)
+            nd = _xpc_next_data(r.text)
+            if nd:
+                break
+            ck2 = _xpc_rotate_ward(ck, r.headers)
+            if ck2 != ck:
+                ck = ck2
+                page_headers["Cookie"] = ck
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[xpc] 网页抓取失败 attempt=%s: %s", attempt, str(exc)[:120])
+        time.sleep(0.4)
+
+    detail = None
+    if nd:
+        try:
+            detail = nd["props"]["pageProps"]["detail"]
+        except Exception:
+            detail = None
+    if not detail:
+        raise ResolveError(
+            "新片场风控校验未通过",
+            "浏览器里的新片场 Cookie 已过期或没通过安全验证。请用 Chrome / Edge 打开 "
+            "https://www.xinpianchang.com 正常登录并看一个视频，再回来重试点「解析」。",
+            category="cookie_invalid_or_expired",
+        )
+    video = detail.get("video") or {}
+    vid = video.get("vid") or detail.get("vid") or ""
+    appkey = video.get("appKey") or ""
+    token = (detail.get("media_play_token") or video.get("token")
+             or detail.get("token") or "")
+    expired = video.get("expiredAt") or detail.get("media_play_expired_at") or ""
+    if not (vid and appkey and token and expired):
+        raise ResolveError("新片场解析失败", "页面里缺少播放鉴权参数（vid/appKey/token/expiredAt）。",
+                           category="parse_failed")
+
+    api = ("https://mod-api.xinpianchang.com/mod/api/v2/media/%s" % vid)
+    api_params = {"appKey": appkey, "token": token, "expiredAt": expired,
+                  "extend": "userInfo,userStatus"}
+    api_headers = {
+        "User-Agent": _XPC_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.xinpianchang.com/",
+        "Origin": "https://www.xinpianchang.com",
+        "Cookie": ck,
+    }
+    try:
+        rr = sess.get(api, params=api_params, headers=api_headers, timeout=(12, 30),
+                      proxies={"http": proxy, "https": proxy} if proxy else None)
+        payload = rr.json()
+    except Exception as exc:  # noqa: BLE001
+        raise ResolveError("新片场解析失败", "播放接口请求失败：%s" % str(exc)[:200],
+                           category="parse_failed") from None
+    data = (payload or {}).get("data") or {}
+    if not data or (payload.get("status") not in (0, None)):
+        raise ResolveError(
+            "新片场播放鉴权失败",
+            "播放接口返回：%s（token 可能已过期）。请重新点「解析」，工具会重新取一次 token。"
+            % str(payload.get("message") or payload.get("status") or "")[:120],
+            category="cookie_invalid_or_expired",
+        )
+
+    # progressive：不同清晰度的 mp4 直链；每个 format 必带 Range，否则 CDN 403
+    fmt_headers = {"User-Agent": _XPC_UA, "Referer": "https://www.xinpianchang.com/",
+                   "Range": "bytes=0-"}
+    formats: list[dict[str, Any]] = []
+    for p in (data.get("resource") or {}).get("progressive") or []:
+        pu = p.get("url")
+        if not pu:
+            continue
+        h = int(p.get("height") or 0)
+        w = int(p.get("width") or 0)
+        formats.append({
+            "url": pu,
+            "format_id": "xpc-%s" % (h or len(formats) + 1),
+            "format": "xpc-%s" % (h or "mp4"),
+            "ext": "mp4",
+            "protocol": "https",
+            "width": w,
+            "height": h,
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "http_headers": dict(fmt_headers),
+        })
+    if not formats:
+        raise ResolveError("新片场解析失败", "页面里没有可下载的 mp4 直链（可能已删除或仅 App 可看）。",
+                           category="parse_failed")
+    formats.sort(key=lambda f: f.get("height") or 0, reverse=True)
+    thumb = data.get("cover") or detail.get("cover") or ""
+    return {
+        "id": vid,
+        "title": data.get("title") or detail.get("title") or "新片场视频",
+        "duration": data.get("duration") or detail.get("duration"),
+        "thumbnail": thumb,
+        "webpage_url": url,
+        "extractor": "xinpianchang",
+        "extractor_key": "Xinpianchang",
+        "ext": "mp4",
+        "http_headers": dict(fmt_headers),
+        "formats": formats,
+    }
+
+
 # 金牌影院（nmwchxx.com）：第三方影视聚合站（Next.js SPA），yt-dlp 无提取器。
 # 播放地址不在页面里，而是前端 JS 调自签 API：
 #   GET /api/mw-movie/anonymous/v2/video/episode/url?clientType=1&id={vodId}&nid={集ID}
@@ -5999,6 +6202,10 @@ def _probe_impl(url: str, cookie: str = "", proxy: str = "") -> dict[str, Any]:
         return _liblib_info(url)
     if "yy.com" in (host or ""):
         return _yy_info(url, proxy=proxy)
+    # 新片场：yt-dlp 内置解析器只传 appKey，站点升级鉴权后恒 403（invalid play token）。
+    # 走专用解析器补齐 token/expiredAt/extend；需本机浏览器登录态过字节 WAF。
+    if "xinpianchang.com" in (host or ""):
+        return _xinpianchang_info(url, cookie=cookie, proxy=proxy)
     # Disney+ Hotstar / KinoPoisk：yt-dlp 已有提取器，显式放行走末尾通用解析，
     # 不再误报"暂未实现该站解析器"（地区/登录限制由 yt-dlp 返回明确错误）。
     if "hotstar.com" in (host or "") or "kinopoisk" in (host or ""):
