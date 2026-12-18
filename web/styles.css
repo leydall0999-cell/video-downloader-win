@@ -7663,3 +7663,14 @@ html.theme-dark .sidebar-reopen {
   box-shadow: 2px 2px 8px rgba(0,0,0,.35);
 }
 html.theme-dark .sidebar-reopen:hover { background: #2a2e38; }
+
+/* 2026-12-18 用户「把详细过程放在这里下方」：审核面板操作按钮下方的步骤明细宿主。
+   🔴 只搬 #comStepsPanel 本体，不复制 DOM；高度封顶，避免撑破固定审核面板。 */
+#comScriptPanel .com-steps-review-host { flex: 0 0 auto; max-height: 30vh; overflow: auto; }
+#comScriptPanel .com-steps-review-host:empty { display: none; }
+#comScriptPanel .com-steps-review-host .com-steps-panel {
+  margin-top: .55rem; padding-top: .5rem; border-top: 1px solid var(--line);
+}
+#comScriptPanel .com-steps-review-host .com-steps { max-height: 16vh; }
+#comScriptPanel .com-steps-review-host .com-logs { max-height: 110px; }
+#comScriptPanel.is-min .com-steps-review-host { display: none; }

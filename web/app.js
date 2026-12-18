@@ -11318,7 +11318,41 @@ el.dwVidPlayer.hidden = true;
     el.comArtifact.title = last;
   };
 
+  // 2026-12-18 用户「把详细过程放在这里下方」：审核面板打开时，把同一个 #comStepsPanel
+  // 从底部粘性进度条搬到「保存修改 / 渲染」按钮下方的宿主；面板收起/最小化时搬回底部。
+  // 只搬 DOM 不复制节点，轮询渲染与折叠状态继续作用在同一个元素上。
+  const _stepsBottomParent = el.comStepsPanel ? el.comStepsPanel.parentElement : null;
+  const _stepsBottomNext = el.comStepsPanel ? el.comStepsPanel.nextSibling : null;
+  const _stepsReviewHost = $('comStepsReviewHost');
+  const syncComStepsPlacement = () => {
+    const sp = el.comStepsPanel;
+    if (!sp || !_stepsBottomParent || !_stepsReviewHost || !el.comScriptPanel) return;
+    const inReview = !el.comScriptPanel.hidden && !el.comScriptPanel.classList.contains('is-min');
+    if (inReview) {
+      if (sp.parentElement !== _stepsReviewHost) {
+        _stepsReviewHost.appendChild(sp);
+        if (sp.tagName.toLowerCase() === 'details' && !sp.dataset.reviewAutoOpened) {
+          sp.open = true;
+          sp.dataset.reviewAutoOpened = '1';
+        }
+      }
+      return;
+    }
+    if (sp.parentElement !== _stepsBottomParent) {
+      const anchor = _stepsBottomNext && _stepsBottomNext.parentNode === _stepsBottomParent
+        ? _stepsBottomNext : null;
+      _stepsBottomParent.insertBefore(sp, anchor);
+    }
+  };
+  if (el.comScriptPanel && typeof MutationObserver !== 'undefined') {
+    new MutationObserver(() => syncComStepsPlacement()).observe(el.comScriptPanel, {
+      attributes: true, attributeFilter: ['hidden', 'class'],
+    });
+  }
+  syncComStepsPlacement();
+
   const renderComSteps = (st) => {
+    syncComStepsPlacement();
     const steps = Array.isArray(st.steps) ? st.steps : [];
     const logs = Array.isArray(st.logs) ? st.logs : [];
     // 时间轴头部同源进度「第 x/y 步 · 名称 详情」——与步骤面板取同一份 steps，别另建一套口径

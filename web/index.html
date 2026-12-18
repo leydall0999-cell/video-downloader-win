@@ -3404,9 +3404,8 @@
            步骤详情里的绝对路径（转写稿 / 脚本 json）不再留在步骤行里把它撑成三行，
            统一抽到进度条正下方这一行单行展示（超长尾部省略，悬停看全路径）。 -->
       <div id="comArtifact" class="com-artifact" hidden title="" data-page-node-id="comArtifactLine"></div>
-      <!-- 步骤明细（2026-09-18 用户：「这个（页面中段的步骤面板）在这里（进度条）显示就可以了」）：
-           从页面中段独立一块挪进进度条区域，并用 <details> **默认收起**——只露当前一步摘要，
-           点开才是完整步骤 + 运行日志。
+      <!-- 步骤明细（2026-12-18 定稿）：审核面板打开时由 JS 搬到面板按钮下方；面板收起/最小化
+           时回到这里（底部进度条区域）。<details> 首次进入审核面板自动展开，之后尊重手动开合。
            🔴 必须能收起且限高：.com-bottom 是 sticky 常驻条，内容一旦高过视口就会顶穿、
            把整个工作区盖住（2026-09-16 修过的老 bug，详见 styles.css 里 .com-bottom 的注释），
            所以展开区另有 max-height 兜住。 -->
@@ -3465,6 +3464,9 @@
         <a class="btn btn-success btn-sm" id="comScriptFile" hidden download data-page-node-id="n1b6IuWwOrn8qMWPMk7Rmp">⬇ 保存到本机</a>
         <span id="comScriptStatus" class="com-script-status" hidden data-page-node-id="g1ZyyPqcPlH6qVF7Mc1Xgp"></span>
       </div>
+      <!-- 2026-12-18 用户「把详细过程放在这里下方」：步骤明细/运行日志从底部粘性进度条搬到审核面板
+           操作按钮下方；JS 把同一个 #comStepsPanel 搬进来，面板收起/最小化时再搬回底部，不复制 DOM。 -->
+      <div id="comStepsReviewHost" class="com-steps-review-host" data-page-node-id="comStepsReviewHost"></div>
     </div>
             <div class="com-history" id="comHistory" data-page-node-id="aL27uBA4jmSVWj5Xi5k4SO">
         <!-- 2026-09-15 用户明确：本面板（解说历史 = 成片列表）必须是解说页的**最后**一块。
