@@ -47,6 +47,13 @@ class PomoIE(InfoExtractor):
             kw = self._extract_search_keyword(html)
             if kw:
                 routes = self._search_routes(base, kw)
+                # 2026-12-19：自动搜索只交付最佳一条源。桌面端 resolve 从
+                # info["formats"] 取「第一条 HLS」当 play_url，而 yt-dlp 的
+                # format=best 取 preference 最高的那条——多条源时两者会各选
+                # 一头（实测：界面判成西瓜、下载选成暴风）。只留一条，两边
+                # 选到的就是同一个已验证可下的源；其余候选仅作调试记录。
+                if routes:
+                    routes = routes[:1]
         if not routes:
             raise ExtractorError(
                 "pomo: 该页面没有可用视频源（后台手动内容可能已下线，且自动搜索无结果）")
@@ -65,6 +72,7 @@ class PomoIE(InfoExtractor):
                     "protocol": "m3u8_native",
                     "format_id": f"pomo-{len(formats)}",
                     "format_note": name,
+                    "preference": 100 - len(formats),
                 })
             entries_urls.append((name, src, play_url))
 
@@ -121,10 +129,38 @@ class PomoIE(InfoExtractor):
         except Exception as e:
             raise ExtractorError(f"pomo: API 响应非 JSON: {str(e)[:80]}") from e
 
+    @staticmethod
+    def _match_score(name: str, keyword: str) -> int:
+        """标题与搜索词匹配度：3=完全一致，2=前缀，1=包含，0=无关。
+
+        2026-12-19 实测（gid=3684「欢迎来龙餐馆」）：auto_search 会返回 23 条，
+        大半是「欢迎来北方」「我师傅是黄飞鸿」等无关结果；不过滤就直接把无关片
+        暴露成格式，yt-dlp 默认还会选中它们。必须按标题相关性筛 + 排序。
+        """
+        def _norm(s: str) -> str:
+            return re.sub(r"[\s《》【】\[\]（）()·:：\-_~～]+", "", s or "").lower()
+        n, k = _norm(name), _norm(keyword)
+        if not n or not k:
+            return 0
+        if n == k:
+            return 3
+        if n.startswith(k) or k.startswith(n):
+            return 2
+        if k in n:
+            return 1
+        return 0
+
     def _search_routes(self, base: str, keyword: str) -> list[tuple[str, str]]:
         """自动搜索：auto_search 结果自带 play_url（含 m3u8），直接提取；
-        无 m3u8 时用 auto_detail 拿剧集 → parse API 兜底。"""
-        routes: list[tuple[str, str]] = []
+        无 m3u8 时用 auto_detail 拿剧集 → parse API 兜底。
+
+        对搜索结果的标题按 keyword 做相关性过滤与排序（精确匹配优先），
+        避免把同名搜索带出的无关条目当成可下载源。
+        """
+        # 站点优先级：2026-12-19 实测，西瓜的 m3u8 分片 /redirect/... 全部 404
+        # （m3u8 能读但下不了）；暴风/天堂/非凡分片均 206 可下。暴风优先。
+        site_prio = {"暴风": 0, "天堂": 1, "非凡": 2, "西瓜": 3}
+        cands: list[tuple[int, int, int, str, str]] = []
         data = self._api_json(base, "type=auto_search&wd=" + urllib.parse.quote(keyword))
         sources = (data.get("data") or {}) if isinstance(data.get("data"), dict) else {}
         for site_name, items in sources.items():
@@ -132,11 +168,13 @@ class PomoIE(InfoExtractor):
                 continue
             for it in items:
                 label = (it.get("name") or "").strip() or str(site_name)
+                score = self._match_score(label, keyword)
                 pu = it.get("play_url") or ""
                 # play_url 形如 "HD中字$https://...m3u8" 或 "HD$url$$$HD$url"；取最后一个 m3u8
                 m3u8s = re.findall(r"https?://[^\s$]+\.m3u8[^\s$]*", pu)
                 if m3u8s:
-                    routes.append((f"{site_name}·{label}", m3u8s[-1]))
+                    cands.append((score, site_prio.get(str(site_name), 9), len(cands),
+                                  f"{site_name}·{label}", m3u8s[-1]))
                     continue
                 # 无 m3u8：走 auto_detail + parse 兜底
                 site_id = it.get("id")
@@ -152,10 +190,19 @@ class PomoIE(InfoExtractor):
                         for ep in (rt.get("episodes") or []):
                             u = ep.get("url") or ""
                             if u:
-                                routes.append((f"{site_name}·{ep.get('name') or ''}", u))
+                                cands.append((score, site_prio.get(str(site_name), 9), len(cands),
+                                              f"{site_name}·{ep.get('name') or ''}", u))
                 except Exception:
                     continue
-        return routes
+        if not cands:
+            return []
+        best = max(c[0] for c in cands)
+        # 有匹配就只保留最高匹配档（精确匹配优先于前缀/包含），避免同名带出的
+        # 衍生片（如「奥德赛：海神的诅咒」）混进可选源；全都无匹配才原样保留。
+        pool = [c for c in cands if c[0] == best] if best > 0 else list(cands)
+        # 高匹配在前；同档按站点优先级（可下的站点先），再按搜索原始顺序
+        pool.sort(key=lambda c: (-c[0], c[1], c[2]))
+        return [(c[3], c[4]) for c in pool]
 
     def _parse_src(self, base: str, src: str) -> str:
         """调 parse API 把视频源 URL 解析成 m3u8 直链。"""
