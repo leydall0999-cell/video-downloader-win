@@ -60,7 +60,7 @@ def _cookie_diag(key: str, value: str = "") -> None:
             f.write(f"[{ts}] {key}={value}\n")
     except Exception:
         pass
-from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode
+from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, quote
 
 logger = logging.getLogger(__name__)
 
@@ -1944,7 +1944,7 @@ _CLOUD_POOL_TIMEOUT = 6       # 国内 VPS 单程 6s 足够；再慢当作不可
 _CLOUD_POOL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 # domain -> (ts, header, ckey)；header/ckey 允许其一为空（优酷可能只有 ckey）
-_cloud_pool_mem: dict[str, tuple[float, str, str]] = {}
+_cloud_pool_mem: dict[str, tuple[float, str, str, str]] = {}
 _cloud_pool_down_until: float = 0.0   # 云端整体不可达的全局冷却截止点
 
 
@@ -1964,17 +1964,17 @@ def _cloud_pool_cfg() -> tuple[str, str]:
     return url, token
 
 
-def _cloud_pool_fetch(domain: str) -> tuple[str, str]:
-    """回读云端池一次，返回 (header, ckey)；任何失败都返回 ("","") 不抛。"""
+def _cloud_pool_fetch(domain: str) -> tuple[str, str, str]:
+    """回读云端池一次，返回 (header, ckey, ckey_utid)；任何失败都返回 ("","","") 不抛。"""
     global _cloud_pool_down_until
     domain = (domain or "").strip().lower()
     if not domain or _requests is None:
-        return "", ""
+        return "", "", ""
     if time.time() < _cloud_pool_down_until:
-        return "", ""
+        return "", "", ""
     url, token = _cloud_pool_cfg()
     if not url or not token:
-        return "", ""
+        return "", "", ""
     try:
         r = _requests.post(
             url.rstrip("/") + "/api/cookie/pool-admin",
@@ -1986,20 +1986,21 @@ def _cloud_pool_fetch(domain: str) -> tuple[str, str]:
         if r.status_code != 200:
             # 旧版云端无 get 动作（400）/ 令牌失效（403）⇒ 当作没有，不报警不重试
             _cookie_diag("cloud_pool_http", f"domain={domain} code={r.status_code}")
-            return "", ""
+            return "", "", ""
         d = r.json() or {}
         if not d.get("ok"):
-            return "", ""
+            return "", "", ""
         header = str(d.get("header") or "")
         ckey = str(d.get("ckey") or "")
+        utid = str(d.get("ckey_utid") or "")
         if header:
             _cookie_diag("cloud_pool_hit", f"domain={domain} len={len(header)}")
-        return header, ckey
+        return header, ckey, utid
     except Exception as e:
         # 云端不可达：全局冷却 60s，避免此后每个域每种解析都去吃一次连接超时
         _cloud_pool_down_until = time.time() + 60
         _cookie_diag("cloud_pool_error", f"domain={domain} {str(e)[:120]}")
-        return "", ""
+        return "", "", ""
 
 
 def _cloud_pool_cookie(domain: str) -> str:
@@ -2010,11 +2011,11 @@ def _cloud_pool_cookie(domain: str) -> str:
     now = time.time()
     item = _cloud_pool_mem.get(domain)
     if item:
-        ts, header, _ck = item
+        ts, header, _ck, _ut = item
         if now - ts < (_CLOUD_POOL_HIT_TTL if header else _CLOUD_POOL_MISS_TTL):
             return header
-    header, ckey = _cloud_pool_fetch(domain)
-    _cloud_pool_mem[domain] = (now, header, ckey)
+    header, ckey, utid = _cloud_pool_fetch(domain)
+    _cloud_pool_mem[domain] = (now, header, ckey, utid)
     return header
 
 
@@ -2026,12 +2027,28 @@ def _cloud_pool_ckey(domain: str) -> str:
     now = time.time()
     item = _cloud_pool_mem.get(domain)
     if item:
-        ts, _h, ckey = item
+        ts, _h, ckey, _ut = item
         if now - ts < (_CLOUD_POOL_HIT_TTL if _h else _CLOUD_POOL_MISS_TTL):
             return ckey
-    header, ckey = _cloud_pool_fetch(domain)
-    _cloud_pool_mem[domain] = (now, header, ckey)
+    header, ckey, utid = _cloud_pool_fetch(domain)
+    _cloud_pool_mem[domain] = (now, header, ckey, utid)
     return ckey
+
+
+def _cloud_pool_utid(domain: str) -> str:
+    """云端池优酷 ckey 配套 utid（与 Cookie/ckey 同一次回读，共享 TTL 缓存）。"""
+    domain = (domain or "").strip().lower()
+    if not domain:
+        return ""
+    now = time.time()
+    item = _cloud_pool_mem.get(domain)
+    if item:
+        ts, _h, _ck, utid = item
+        if now - ts < (_CLOUD_POOL_HIT_TTL if _h else _CLOUD_POOL_MISS_TTL):
+            return utid
+    header, ckey, utid = _cloud_pool_fetch(domain)
+    _cloud_pool_mem[domain] = (now, header, ckey, utid)
+    return utid
 
 
 def _pooled_cookie(domain: str) -> str:
@@ -2056,6 +2073,18 @@ def _pooled_ckey(domain: str) -> str:
     if ck:
         return ck
     return _cloud_pool_ckey(domain)
+
+
+def _pooled_ckey_utid(domain: str) -> str:
+    """优酷 ckey 配套 utid 单一入口：本机公共池 → 云端池回读（UPS 必需）。"""
+    try:
+        from cookie_pool import get_ckey_utid as _pool_utid_get
+        ut = _pool_utid_get(domain) or ""
+    except Exception:
+        ut = ""
+    if ut:
+        return ut
+    return _cloud_pool_utid(domain)
 
 def _find_host_cookie_profile(host: str) -> tuple[str, str] | None:
     """探测哪个浏览器的哪个 Profile 含有目标站点的 cookie，返回 (browser, profile)。
@@ -3668,10 +3697,10 @@ def _youku_ups_ckey(vid: str, cookie: str, ckey: str, utid: str, proxy: str = ""
         _handlers["https"] = _proxy
     _opener = urllib.request.build_opener(urllib.request.ProxyHandler(_handlers)) if _handlers else None
     params = (
-        f"vid={vid}&ccode=0501&client_ip=0.0.0.0&app_ver=1.0.75&client_ts=1787502724"
+        f"vid={vid}&ccode=0501&client_ip=0.0.0.0&app_ver=1.0.75&client_ts={int(time.time())}"
         f"&fu=0&vr=0&rst=mp4&dq=mp4&os=android&bt=phone&bd=&tict=0&d=0&needbf=1"
         f"&site=1&aw=w&vs=1.0&pver=1&wintype=xplayer_m3u8&play_ability=1024"
-        f"&utid={utid}&ckey={ckey}"
+        f"&utid={quote(utid or '', safe='')}&ckey={quote(ckey or '', safe='')}"
     )
     api = f"https://ups.youku.com/ups/get.json?{params}"
     req = urllib.request.Request(
@@ -3747,19 +3776,21 @@ def _youku_ups_ckey(vid: str, cookie: str, ckey: str, utid: str, proxy: str = ""
         category="parse_failed",
     )
 
-def _youku_info(url: str, cookie: str = "", ckey: str = "", proxy: str = "") -> dict[str, Any]:
+def _youku_info(url: str, cookie: str = "", ckey: str = "", proxy: str = "", utid: str = "") -> dict[str, Any]:
     """优酷专用解析：UPS + ckey 拿 m3u8。返回 yt-dlp 兼容 info dict。"""
     vid = _youku_vid(url)
     if not vid:
         raise ResolveError("优酷解析失败", "无法从链接识别视频 ID。", category="parse_failed")
 
-    # utid = cna cookie 值（UPS 必需）
-    utid = ""
-    for part in (cookie or "").split(";"):
-        k, _, v = part.partition("=")
-        if k.strip() == "cna":
-            utid = v.strip()
-            break
+    # utid：UPS 必需。优先用与 ckey 配套保存的 utid（worker 截获）；池内 Cookie
+    # 往往没有 cna，只靠 Cookie 推 utid 会是空串 ⇒ UPS 必失败（2026-12-19）。
+    utid = (utid or "").strip()
+    if not utid:
+        for part in (cookie or "").split(";"):
+            k, _, v = part.partition("=")
+            if k.strip() == "cna":
+                utid = v.strip()
+                break
 
     if not ckey:
         raise ResolveError(
@@ -3851,10 +3882,11 @@ def _youku_worker_fallback(url: str, cookie: str = "") -> dict[str, Any] | None:
     if not _vurl:
         return None
     _ck = str(data.get("ckey") or "")
+    _ut = str(data.get("utid") or "")
     if _ck:
         try:
             from cookie_pool import add_ckey as _add_ckey
-            _add_ckey("youku.com", _ck, source="worker")
+            _add_ckey("youku.com", _ck, source="worker", utid=_ut)
         except Exception:
             pass
     _proto = str(data.get("protocol") or ("m3u8_native" if ".m3u8" in _vurl.lower() else "https"))
@@ -3879,8 +3911,9 @@ def _youku_dispatch(url: str, cookie: str = "", proxy: str = "") -> dict[str, An
     """优酷统一入口（UPS + 共享池 Cookie/ckey；缺 ckey 时回退 ECS worker）。"""
     _yk_cookie = cookie or _pooled_cookie("youku.com")
     _yk_ckey = _pooled_ckey("youku.com")
+    _yk_utid = _pooled_ckey_utid("youku.com")
     try:
-        return _youku_info(url, _yk_cookie, _yk_ckey, proxy=proxy)
+        return _youku_info(url, _yk_cookie, _yk_ckey, proxy=proxy, utid=_yk_utid)
     except ResolveError as _e:
         if getattr(_e, "category", "") not in ("need_ckey", "parse_failed"):
             raise

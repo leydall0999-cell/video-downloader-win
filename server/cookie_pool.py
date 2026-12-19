@@ -881,11 +881,13 @@ def is_guest_only(domain: str, header: str) -> bool:
     return _structural_check(d, header) is None
 
 
-def add_ckey(domain: str, ckey: str, source: str = "contrib") -> bool:
+def add_ckey(domain: str, ckey: str, source: str = "contrib", utid: str = "") -> bool:
     """存优酷 ckey 播放签名（与 Cookie 同域存储，独立时效）。
 
     ckey 是优酷 UPS 接口必需的播放签名参数（YoukuIE 不会生成，缺则 -3007）。
     它有时效（数小时~1天），过期需用户重新 Copy as cURL 贡献。
+    utid 是 UPS 另一必需参数（由播放器生成，与 ckey 配套；池内 Cookie 常缺 cna，
+    不能拿 Cookie 的 cna 顶替），随 ckey 一起落盘供直连 UPS 复用（2026-12-19）。
     """
     domain = _norm_domain(domain)
     if not is_allowed(domain):
@@ -902,7 +904,9 @@ def add_ckey(domain: str, ckey: str, source: str = "contrib") -> bool:
                 data = json.loads(f.read_text())
             except Exception:
                 data = {}
-        data["ckey"] = {"ckey": ckey, "ts": int(time.time()), "source": source}
+        _prev_ck = data.get("ckey") or {}
+        _cu = (utid or "").strip() or str(_prev_ck.get("utid") or "")
+        data["ckey"] = {"ckey": ckey, "ts": int(time.time()), "source": source, "utid": _cu}
         try:
             _POOL_DIR.mkdir(parents=True, exist_ok=True)
             atomic_io.atomic_write_json(f, data, indent=None)
@@ -933,6 +937,27 @@ def get_ckey(domain: str) -> str | None:
         except Exception as e:
             logger.warning("[cookie_pool] get_ckey read error domain=%s: %s", d, e)
     logger.info("[cookie_pool] get_ckey miss domain=%s", domain)
+    return None
+
+
+def get_ckey_utid(domain: str) -> str | None:
+    """读取与最新有效 ckey 配套的 utid（UPS 必需；与 ckey 同 TTL/同条目）。无则 None。"""
+    for d in _candidates(domain):
+        f = _pool_file(d)
+        if not f.exists():
+            continue
+        try:
+            data = json.loads(f.read_text())
+            item = data.get("ckey")
+            if not item or not item.get("ckey"):
+                continue
+            if time.time() - item.get("ts", 0) > _TTL:
+                continue
+            ut = str(item.get("utid") or "").strip()
+            if ut:
+                return ut
+        except Exception as e:
+            logger.warning("[cookie_pool] get_ckey_utid read error domain=%s: %s", d, e)
     return None
 
 
