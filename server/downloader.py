@@ -3707,7 +3707,25 @@ def _youku_ups_ckey(vid: str, cookie: str, ckey: str, utid: str, proxy: str = ""
     d = data.get("data", {}) or {}
     # 优酷完整可播放流在 streams 字段（会员/有权限内容才有）；stream 是含试看的混合字段。
     # 优先 streams，避免拿试看流当完整片（会下到 6 分钟残片）。
+    # 2026-12-19 实测：免费片 UPS 只回 stream（streams 为空），且 stream 里的时长等于整片
+    # video.seconds；只有「时长覆盖整片」的 stream 项才采用，仍拒绝试看残片。
     full = d.get("streams") or []
+    if not full:
+        _stream = d.get("stream") or []
+        try:
+            _secs = float((d.get("video") or {}).get("seconds") or 0)
+        except (TypeError, ValueError):
+            _secs = 0.0
+        if _stream and _secs > 0:
+            _whole = []
+            for _s in _stream:
+                try:
+                    _ms = float(_s.get("milliseconds_video") or _s.get("milliseconds_audio") or 0)
+                except (TypeError, ValueError):
+                    _ms = 0.0
+                if _ms / 1000.0 >= _secs - 3:
+                    _whole.append(_s)
+            full = _whole
     if full:
         return full
     # 无完整流：判断是否会员专享受限
@@ -3815,13 +3833,62 @@ def _youku_info(url: str, cookie: str = "", ckey: str = "", proxy: str = "") -> 
     }
 
 
+def _youku_worker_fallback(url: str, cookie: str = "") -> dict[str, Any] | None:
+    """UPS 缺 ckey/失败时走 ECS Playwright worker 内嵌播放器解析（2026-12-19）。
+
+    worker 打开 player.youku.com/embed/<vid>，让播放器自行生成 ckey 并截最终流；
+    顺带把截到的 ckey 写回公共池，后续请求可直接走 UPS 快速通道。未配置 worker
+    返回 None，交由调用方走各自兜底。
+    """
+    if not (os.environ.get("VDL_WORKER_URL") or os.environ.get("VDL_COOKIE_REFILL_URL")
+            or os.environ.get("VDL_COOKIE_REFILL_TOKEN") or os.environ.get("VDL_COOKIE_SYNC_TOKEN")):
+        return None
+    try:
+        data = _call_vps_worker("youku", url, cookie=cookie or "")
+    except ResolveError:
+        return None
+    _vurl = str(data.get("video_url") or "")
+    if not _vurl:
+        return None
+    _ck = str(data.get("ckey") or "")
+    if _ck:
+        try:
+            from cookie_pool import add_ckey as _add_ckey
+            _add_ckey("youku.com", _ck, source="worker")
+        except Exception:
+            pass
+    _proto = str(data.get("protocol") or ("m3u8_native" if ".m3u8" in _vurl.lower() else "https"))
+    return {
+        "id": data.get("video_id", ""),
+        "title": data.get("title") or "优酷视频",
+        "duration": data.get("duration"),
+        "webpage_url": data.get("webpage_url") or url,
+        "extractor_key": "YoukuWorker",
+        "extractor": "youku",
+        "ext": "mp4",
+        "direct": True,
+        "url": _vurl,
+        "protocol": _proto,
+        "thumbnail": data.get("thumbnail", ""),
+        "http_headers": data.get("http_headers") or {
+            "User-Agent": _YOUKU_M_UA, "Referer": "https://player.youku.com/"},
+    }
+
+
 def _youku_dispatch(url: str, cookie: str = "", proxy: str = "") -> dict[str, Any]:
-    """优酷统一入口（UPS + 共享池 Cookie/ckey）。"""
+    """优酷统一入口（UPS + 共享池 Cookie/ckey；缺 ckey 时回退 ECS worker）。"""
     _yk_cookie = cookie or _pooled_cookie("youku.com")
     _yk_ckey = _pooled_ckey("youku.com")
     try:
         return _youku_info(url, _yk_cookie, _yk_ckey, proxy=proxy)
-    except ResolveError:
+    except ResolveError as _e:
+        if getattr(_e, "category", "") not in ("need_ckey", "parse_failed"):
+            raise
+        _info = _youku_worker_fallback(url, cookie=_yk_cookie or "")
+        if _info:
+            logger.info("[youku] UPS 不可用(%s)，worker 内嵌播放器解析成功",
+                        getattr(_e, "category", "") or "parse_failed")
+            return _info
         raise
     except Exception as _e:
         raise ResolveError(
